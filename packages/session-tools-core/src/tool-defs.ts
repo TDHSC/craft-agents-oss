@@ -239,9 +239,12 @@ export const SpawnSessionSchema = z.object({
   enabledSourceSlugs: z.array(z.string()).optional().describe('Source slugs to enable in the new session'),
   permissionMode: z.enum(['safe', 'ask', 'guarded', 'allow-all']).optional().describe('Permission mode for the new session. Never looser than the spawning session\'s current mode (safe < ask < guarded < allow-all); a looser value is lowered to it.'),
   thinkingLevel: z.enum(['off', 'low', 'medium', 'high', 'xhigh', 'max']).optional()
-    .describe('Reasoning level for the new session. Silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash). Omit to inherit the workspace default.'),
+    .describe('Reasoning level for the new session. Silently ignored on non-reasoning models (e.g. gpt-4o). Omit to inherit the workspace default.'),
   labels: z.array(z.string()).optional().describe('Labels for the new session'),
   workingDirectory: z.string().optional().describe('Working directory for the new session'),
+  projectId: z.string().optional().describe('Workspace project id to bind the new session to. Inherits the project working directory unless overridden.'),
+  codingMode: z.boolean().optional().describe('Start the new session in Coding mode (true) or the default mode (false). Omit to inherit the spawning session\'s mode.'),
+  worktreePath: z.string().optional().describe('Absolute path of an existing git worktree or checkout for the new session to work in. Starts it in Coding mode there; fails if the path is not inside a git work tree. Use instead of workingDirectory.'),
   attachments: z.array(z.object({
     path: z.string().describe('Absolute file path on disk'),
     name: z.string().optional().describe('Display name (defaults to file basename)'),
@@ -279,7 +282,7 @@ export const ArchiveSessionSchema = z.object({
 
 export const CreateTaskSchema = z.object({
   title: z.string().describe('Short task title shown on the board (also drives the slug)'),
-  description: z.string().describe('What the task should accomplish — becomes the task goal and the initial node prompt'),
+  description: z.string().describe('What the task should accomplish — becomes the task goal and the initial node prompt. Self-contained: the agent that works on it sees none of this conversation'),
   acceptanceCriteria: z.string().optional().describe('Freeform rubric the final result is verified against'),
   sources: z.array(z.string()).optional().describe('Source slugs to enable on the task sessions'),
   skills: z.array(z.string()).optional().describe('Skill slugs applied to dispatched task prompts'),
@@ -371,6 +374,7 @@ export const ListSessionsSchema = z.object({
   status: z.string().optional().describe('Filter by status'),
   label: z.string().optional().describe('Filter by label'),
   search: z.string().optional().describe('Substring match on session name'),
+  archived: z.boolean().optional().describe('true lists only archived sessions; omit (or false) for sessions that are not archived, as the app lists them'),
   sortBy: z.enum(['recent', 'name', 'status']).optional().describe('Sort order (default: recent)'),
   limit: z.number().optional().describe('Max sessions to return (default 20, max 100)'),
   offset: z.number().optional().describe('Skip first N results (for pagination)'),
@@ -488,7 +492,9 @@ Opens a browser window for the user to sign in with their Slack account.
 
 Opens a browser window for the user to sign in with their Microsoft account.
 
-**Supported services:** Outlook, Calendar, OneDrive, Teams, SharePoint
+**Supported services:** Outlook, Calendar, OneDrive, Teams, SharePoint (\`api.microsoftService\`), or custom Microsoft Graph scopes (\`api.microsoftScopes\`)
+
+Signs in with the built-in Microsoft app unless the source sets its own app registration: \`api.microsoftOAuthClientId\`, plus \`api.microsoftTenantId\` for a single-tenant app.
 
 **IMPORTANT:** After calling this tool, execution will be paused while OAuth completes.`,
 
@@ -641,9 +647,11 @@ Use this to delegate tasks to parallel sessions — research, analysis, drafts, 
 Call with help=true first to discover available connections, models, and sources.
 When spawning, the 'prompt' parameter is required.
 
-Optional overrides: \`model\`, \`llmConnection\`, \`permissionMode\`, \`thinkingLevel\`, \`enabledSourceSlugs\`, \`labels\`, \`workingDirectory\`. Omitted fields inherit from the spawning session or the workspace default.
+Optional overrides: \`model\`, \`llmConnection\`, \`permissionMode\`, \`thinkingLevel\`, \`enabledSourceSlugs\`, \`labels\`, \`workingDirectory\`, \`projectId\`, \`codingMode\`. Omitted fields inherit from the spawning session or the workspace default.
 
-\`thinkingLevel\` is silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash) — the SDK drops the reasoning param rather than erroring. Use it when you want to force deeper reasoning on a supported model, or set it to \`off\` when spawning a session that doesn't need to think.
+For coding work in parallel, give the child its own worktree: create it first (e.g. \`git worktree add ../<repo>-<branch> -b <branch>\` from the repository), then pass its path as \`worktreePath\`. The child starts in Coding mode in that checkout, so its edits never collide with yours.
+
+\`thinkingLevel\` is silently ignored on non-reasoning models (e.g. gpt-4o) — the SDK drops the reasoning param rather than erroring. Use it when you want to force deeper reasoning on a supported model, or set it to \`off\` when spawning a session that doesn't need to think.
 
 The spawned session appears in the session list and runs fire-and-forget.
 Only use 'attachments' for existing file paths on disk — the tool reads them automatically.`,
@@ -675,7 +683,7 @@ Use it for durable project knowledge: a decision, a gotcha, a convention, a user
 
   create_task: `Create a Craft Agents Task on the kanban board — writes tasks/<slug>/task.yaml and creates its orchestrator session. CREATION ONLY: the task lands in "todo" and is NOT run; starting it is the user's (or an automation's) decision.
 
-Provide title + description (the description becomes the task goal and the initial node prompt). Optional: acceptanceCriteria (verification rubric), sources / skills (workspace slugs), llmConnection + model, workingDirectory, projectId. When projectId is omitted, the task inherits the invoking session's project.
+Provide title + description (the description becomes the task goal and the initial node prompt). The description is all the agent that later works on the task gets, so make it self-contained: what to do, where (files, links, ids) and the decisions already made. Never point back at this conversation ("as discussed above", "item 3 of the plan"). Optional: acceptanceCriteria (verification rubric), sources / skills (workspace slugs), llmConnection + model, workingDirectory, projectId. When projectId is omitted, the task inherits the invoking session's project.
 
 Returns { slug, orchestratorSessionId, taskLabelId, warnings } — unknown source/skill slugs are reported as warnings, not errors. Use it when the user asks to capture or queue work as a task; to execute work right now, use the current session or spawn_session instead.`,
 
@@ -721,7 +729,8 @@ This changes state on GitHub and can lead to the PR merging without further acti
 
   get_session_info: `Get metadata about the current session or a specific session by ID.
 
-Returns labels, status, name, permission mode, projectId (if the session is bound to a project), workingDirectory, and other details.
+Returns labels, status, name, permission mode, projectId (if the session is bound to a project), parentSessionId (for a sub-session), workingDirectory, archived (for an archived session), and other details. isActive is false while the session's agent is not running; an idle session's agent is stopped and starts again with its next message.
+For a task's session (a Tasks board item, e.g. one create_task made), \`task\` holds the task itself: goal, acceptance criteria, subtasks and the path of its task.yaml. Read it before working on a task.
 Call with no arguments to introspect your own session state.`,
 
   get_session_messages: `Read a session's conversation: user messages and assistant replies, with tool calls as one-line summaries.
@@ -733,7 +742,9 @@ Only sessions in the current workspace can be read. Omit sessionId to read your 
   list_sessions: `List sessions in the workspace. Returns total count + paginated results.
 
 Use filters (status, label, search) to narrow results instead of fetching everything. Default limit is 20 sessions.
-Use get_session_info for full details on a specific session (list-then-detail pattern).`,
+Archived sessions are left out, as in the app's session list; pass archived: true to list only archived ones (they carry archived: true).
+Sessions of a Tasks board item carry taskSlug; sub-sessions carry parentSessionId.
+Use get_session_info for full details on a specific session (list-then-detail pattern), including a task's goal and subtasks.`,
 
   list_background_tasks: `List background agents/tasks tracked for a session (running, finished, or orphaned).
 
@@ -873,9 +884,9 @@ export type AgentProfile = 'default' | 'coding';
 
 /**
  * Session tools a `coding` profile keeps, and the condition each one needs. Everything else
- * (Pages, browser, session self-management, inter-session messaging, config/skill/mermaid
- * validation, data/template/LLM helpers, preferences) serves desktop workflows and is dropped.
- * - `always`: kept in every coding session (feature flags still apply)
+ * (archiving sessions, board tasks, messaging-gateway channels, config/skill validation,
+ * template/sandbox helpers, `decide`, preferences) serves desktop workflows and is dropped.
+ * - `always`: kept in every coding session (feature flags and settings still apply)
  * - `sources`: kept while the session has at least one enabled source (auth + MCP resources)
  * - `project`: kept while the session is bound to a project
  */
@@ -883,6 +894,19 @@ export const CODING_PROFILE_TOOLS: Readonly<Record<string, 'always' | 'sources' 
   SubmitPlan: 'always',
   list_background_tasks: 'always',
   send_developer_feedback: 'always',
+  // Diagrams, large data tables, focused LLM calls, and delegating to or reading other sessions
+  mermaid_validate: 'always',
+  transform_data: 'always',
+  call_llm: 'always',
+  spawn_session: 'always',
+  get_session_info: 'always',
+  list_sessions: 'always',
+  // Reporting back: a spawned child (a `worktreePath` child is a Coding session) sets `needs-review`
+  // and messages its parent, any session can answer a message it receives, and Tasks-board and
+  // label/status automations work as in other sessions (craft-agents-oss#1180, #1120).
+  send_agent_message: 'always',
+  set_session_status: 'always',
+  set_session_labels: 'always',
   // PR tools are core to Coding mode; each returns a clean "unavailable" result off a GitHub checkout
   // (no async git gating — see plan D7), so they are always offered there (and only there: CODING_ONLY_TOOLS).
   pr_status: 'always',
@@ -891,8 +915,19 @@ export const CODING_PROFILE_TOOLS: Readonly<Record<string, 'always' | 'sources' 
   pr_set_auto_merge: 'always',
   // Read-only: lets coding sessions read the sessions the user @-mentions or quotes.
   get_session_messages: 'always',
+  // The built-in browser (still behind its setting) checks the web UI being built; Pages hold the
+  // reports and dashboards a coding session produces.
+  browser_tool: 'always',
+  list_pages: 'always',
+  get_page: 'always',
+  create_page: 'always',
+  update_page: 'always',
+  write_page_data: 'always',
+  delete_page: 'always',
   project_memory_append: 'project',
-  source_test: 'sources',
+  // The agent turns a source on with source_test, which restarts the turn with the source's tools;
+  // the `sources` tools below join from the next turn once a source is enabled.
+  source_test: 'always',
   source_oauth_trigger: 'sources',
   source_google_oauth_trigger: 'sources',
   source_slack_oauth_trigger: 'sources',

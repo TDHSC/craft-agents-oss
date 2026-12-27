@@ -62,6 +62,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   'triggeredBy',
   // Project binding (workspace-scoped grouping)
   'projectId',
+  'projectOverride',
   // Kanban: task/subtask hierarchy + board column
   'parentSessionId',
   'kanbanColumn',
@@ -73,6 +74,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   'taskNodeId',
   'taskNodeCount',
   'taskDraft',
+  'taskContextFingerprint',
 ] as const;
 
 export type SessionPersistentField = typeof SESSION_PERSISTENT_FIELDS[number];
@@ -237,6 +239,8 @@ export interface SessionConfig {
   };
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -255,6 +259,8 @@ export interface SessionConfig {
   unattended?: boolean;
   /** Epoch ms at which a rate-limited turn is continued automatically (setting `autoContinueAfterLimitReset`). */
   autoContinueAt?: number;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
 }
 
 /**
@@ -362,6 +368,8 @@ export interface SessionHeader {
   };
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -380,6 +388,8 @@ export interface SessionHeader {
   unattended?: boolean;
   /** Epoch ms at which a rate-limited turn is continued automatically (setting `autoContinueAfterLimitReset`). */
   autoContinueAt?: number;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
   // Pre-computed fields for fast list loading
   /** Number of messages in session */
   messageCount: number;
@@ -468,6 +478,8 @@ export interface SessionMetadata {
   branchFromMessageId?: string;
   /** Workspace-scoped project id this session belongs to (undefined = unbound). */
   projectId?: string;
+  /** This child explicitly uses a different project (or no project) instead of following its parent. */
+  projectOverride?: true;
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task). */
   parentSessionId?: string;
   /** Kanban board column id ('todo' | 'in-progress' | 'done'). Drag-to-move target; independent of sessionStatus. */
@@ -482,4 +494,6 @@ export interface SessionMetadata {
   taskNodeCount?: number;
   /** Tasks Conductor: generate-time draft orchestrator. Hidden from the board until adopted (promoted) by createTask. */
   taskDraft?: boolean;
+  /** Tasks Conductor: fingerprint of the task spec context last sent to this task session's agent (sent again when the spec changes). */
+  taskContextFingerprint?: string;
 }

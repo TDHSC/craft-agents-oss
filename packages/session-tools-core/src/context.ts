@@ -229,6 +229,11 @@ export interface SessionToolContext {
    */
   isGoogleOAuthConfigured?(clientId?: string, clientSecret?: string): boolean;
 
+  /**
+   * Check if Microsoft OAuth can start: the source's own client ID, or the built-in one.
+   */
+  isMicrosoftOAuthConfigured?(clientId?: string): boolean;
+
   // ============================================================
   // Icon Management (for source_test)
   // ============================================================
@@ -427,12 +432,12 @@ export interface SessionToolContext {
    * Only available in backends that run alongside SessionManager (Claude in-process, Pi subprocess).
    * Codex and other backends leave this undefined — callers should degrade gracefully (restart required).
    *
-   * `availability` is always `'next-turn'` when activation succeeds: both Claude SDK
-   * (frozen `mcpServers` at `query()` start) and Pi (subprocess reloads proxy tools
-   * on the next `handlePrompt`) require the current turn to end before new tools
-   * are callable. The backend handles this via the existing source_activated + auto_retry
-   * machinery — the current turn is aborted and the renderer resends the user's
-   * original message with a `[{slug} activated]` suffix.
+   * `availability` is always `'next-turn'` when activation succeeds: both Claude (sets
+   * each turn's MCP servers at turn start) and Pi (subprocess reloads proxy tools on the
+   * next `handlePrompt`) need a new turn before new tools are callable. The backend
+   * handles this via the existing source_activated + auto_retry machinery — the current
+   * turn ends and the server resends the user's original message with a
+   * `[{slug} activated]` suffix.
    */
   activateSourceInSession?(sourceSlug: string): Promise<{
     ok: boolean;
@@ -851,9 +856,31 @@ export interface SessionInfo {
   createdAt: number;
   updatedAt?: number;
   workingDirectory?: string;
+  projectId?: string;
+  /** The session this one is a sub-session of (a spawned session, a task's subtask) */
+  parentSessionId?: string;
   llmConnection?: string;
   model?: string;
+  /** Whether the session's agent runtime is up; an idle session's is released, and its next message starts it again */
   isActive: boolean;
+  /** Set when the session is archived */
+  archived?: boolean;
+  /** The task the session belongs to (its own session, or a subtask's) */
+  task?: SessionTaskInfo;
+}
+
+/** A task as get_session_info reports it; the content fields are absent when task.yaml can't be read. */
+export interface SessionTaskInfo {
+  slug: string;
+  /** task.yaml, the task's full spec */
+  specPath: string;
+  /** The subtask (DAG node) this session runs, for a subtask's session */
+  nodeId?: string;
+  title?: string;
+  goal?: string;
+  acceptanceCriteria?: string;
+  /** Empty when the task is a single step (its goal) */
+  subtasks?: Array<{ id: string; title: string; prompt?: string; dependsOn?: string[] }>;
 }
 
 /** One entry of a session transcript (mirrors the fields of core's `Message` that get_session_messages prints). */
@@ -979,6 +1006,13 @@ export interface SessionListItem {
   labels: string[];
   status: string;
   createdAt: number;
+  projectId?: string;
+  /** Set for a sub-session */
+  parentSessionId?: string;
+  /** Set for a task's sessions: get_session_info returns the task's content */
+  taskSlug?: string;
+  /** Set for an archived session (listed only with `archived: true`) */
+  archived?: boolean;
 }
 
 /** Options for list_sessions filtering and pagination. */
@@ -986,6 +1020,8 @@ export interface ListSessionsOptions {
   status?: string;
   label?: string;
   search?: string;
+  /** true: archived sessions only; omitted or false: sessions that are not archived, as the app lists them */
+  archived?: boolean;
   sortBy?: 'recent' | 'name' | 'status';
   limit?: number;
   offset?: number;
@@ -1004,13 +1040,13 @@ export interface ListSessionsResult {
  */
 export interface SendAgentMessageResult {
   /**
-   * - `delivered`: the target was idle, so it will start processing the message now.
-   * - `queued`: the target was mid-turn; the message is enqueued and will be
-   *   processed after the current turn finishes.
+   * How the target took the message (reported as soon as it is on disk, never after the
+   * target's turn):
+   * - `started`: the target was idle and started a turn for the message.
+   * - `steered`: the target was mid-turn and took the message into that turn.
+   * - `queued`: the target was mid-turn; the message runs after the current turn finishes.
    */
-  delivery: 'delivered' | 'queued';
-  /** Whether the target session was processing a turn when the message arrived. */
-  targetBusy: boolean;
+  delivery: 'started' | 'steered' | 'queued';
 }
 
 /**

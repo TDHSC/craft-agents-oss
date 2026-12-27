@@ -34,6 +34,7 @@ import type { ApiServerConfig } from '../mcp/mcp-pool.ts';
 
 import type {
   AgentBackend,
+  AgentCarryOverState,
   ChatOptions,
   PermissionCallback,
   PlanCallback,
@@ -106,6 +107,10 @@ export interface SpawnSessionRequest {
   workingDirectory?: string;
   /** Workspace project id to bind the spawned session to */
   projectId?: string;
+  /** Overrides the inherited Coding mode */
+  codingMode?: boolean;
+  /** Existing git worktree to work in; implies Coding mode */
+  worktreePath?: string;
   attachments?: Array<{ path: string; name?: string }>;
 }
 
@@ -115,6 +120,8 @@ export interface SpawnSessionResult {
   status: 'started';
   connection?: string;
   model?: string;
+  workingDirectory?: string;
+  codingMode?: boolean;
 }
 
 export interface SpawnSessionHelpResult {
@@ -402,12 +409,13 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
-   * Fire an automation agent event (from automations.json) via AutomationSystem.
+   * Report an agent event (PreToolUse, Stop, …) to the AutomationSystem, which
+   * only matches it: agent events don't run automation actions (#1117).
    * Catches all errors — automations must never break the agent flow.
    *
-   * Non-Claude backends call this directly. ClaudeAgent uses SDK's buildSdkHooks() instead.
+   * Non-Claude backends call this directly; ClaudeAgent would use buildSdkHooks().
    *
-   * @param signal - Optional AbortSignal for cancelling automation execution on abort
+   * @param signal - Optional AbortSignal, passed through to executeAgentEvent
    */
   protected async emitAutomationEvent(event: AutomationAgentEvent, input: SdkAutomationInput, signal?: AbortSignal): Promise<void> {
     try {
@@ -674,6 +682,25 @@ export abstract class BaseAgent implements AgentBackend {
    */
   getPermissionManager(): PermissionManager {
     return this.permissionManager;
+  }
+
+  /**
+   * In-memory session state for the agent that replaces this one: destroy() clears the "Always
+   * Allow" answers and seen-source markers, which still hold for the resumed conversation.
+   */
+  getCarryOverState(): AgentCarryOverState {
+    return {
+      alwaysAllowedCommands: [...this.permissionManager.getWhitelistedCommands()],
+      alwaysAllowedDomains: [...this.permissionManager.getWhitelistedDomains()],
+      seenSources: this.sourceManager.getSeenSources(),
+    };
+  }
+
+  /** Take over the state the session's previous agent returned from getCarryOverState(). */
+  restoreCarryOverState(state: AgentCarryOverState): void {
+    for (const command of state.alwaysAllowedCommands) this.permissionManager.whitelistCommand(command);
+    for (const domain of state.alwaysAllowedDomains) this.permissionManager.whitelistDomain(domain);
+    this.sourceManager.restoreSeenSources(state.seenSources);
   }
 
   /**
@@ -1014,10 +1041,11 @@ ${formattedMessages}
       this.config.markTransferredSessionSummaryApplied?.();
     }
 
-    // Prepend read directive to the message so the model reads SKILL.md first. Host guidance for
-    // this turn goes last, after mention parsing, so it can never register a skill or source.
+    // Prepend read directive to the message so the model reads SKILL.md first. Host context goes
+    // around it after mention parsing (session context before, this turn's guidance last), so it
+    // can never register a skill or source.
     const directive = this.formatSkillDirective(skillPaths);
-    const messageParts = [branchSeedContext, transferredSessionContext, directive, cleanMessage, options?.turnContext].filter(Boolean);
+    const messageParts = [branchSeedContext, transferredSessionContext, options?.sessionContext, directive, cleanMessage, options?.turnContext].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
     // Capture the raw user message for source-activation auto-retry. `cleanMessage`
@@ -1185,6 +1213,10 @@ ${formattedMessages}
         ? expandPath(input.workingDirectory)
         : undefined,
       projectId: input.projectId as string | undefined,
+      codingMode: typeof input.codingMode === 'boolean' ? input.codingMode : undefined,
+      worktreePath: typeof input.worktreePath === 'string' && input.worktreePath
+        ? expandPath(input.worktreePath)
+        : undefined,
       attachments: input.attachments as SpawnSessionRequest['attachments'],
     };
 

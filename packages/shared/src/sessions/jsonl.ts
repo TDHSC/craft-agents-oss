@@ -5,8 +5,11 @@
  * Format: Line 1 = SessionHeader, Lines 2+ = StoredMessage (one per line)
  */
 
-import { openSync, readSync, closeSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'fs';
-import { open, readFile } from 'fs/promises';
+import { openSync, readSync, closeSync, statSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, createWriteStream } from 'fs';
+import type { Stats } from 'fs';
+import { open, stat, readFile, writeFile, rename, unlink } from 'fs/promises';
+import type { FileHandle } from 'fs/promises';
+import { pipeline } from 'stream/promises';
 import { dirname } from 'path';
 import type { SessionHeader, StoredSession, StoredMessage, SessionTokenUsage } from './types.ts';
 import type { PermissionMode } from '../agent/mode-types.ts';
@@ -14,7 +17,34 @@ import { parsePermissionMode } from '../agent/mode-types.ts';
 import { toPortablePath, expandPath, normalizePath } from '../utils/paths.ts';
 import { debug } from '../utils/debug.ts';
 import { safeJsonParse } from '../utils/files.ts';
+import { withTimeout } from '../utils/async.ts';
 import { pickSessionFields } from './utils.ts';
+
+/**
+ * Per-file backstop timeout for an async session-header read. Resident 8 KiB
+ * reads are sub-millisecond; this only fires for a pathologically slow read we
+ * couldn't rule out from metadata (e.g. a non-macOS cloud file). Generous so a
+ * healthy-but-slow disk is never dropped.
+ */
+export const SESSION_HEADER_READ_TIMEOUT_MS = 2000;
+
+/**
+ * Heuristic for a cloud-evicted (dataless / File-Provider-offloaded) file on
+ * macOS: it reports a logical size but zero allocated blocks, so its content is
+ * not resident. Opening/reading it would block on hydration (iCloud / File
+ * Provider) — potentially the Electron main thread — so callers skip these
+ * instead of reading them. `stat` itself is metadata-only and does NOT trigger
+ * materialization, which is what makes this check safe.
+ *
+ * Guarded to darwin: `blocks` isn't a reliable residency signal for Windows
+ * cloud reparse points, and session.jsonl is never sparse, so on macOS
+ * `size > 0 && blocks === 0` reliably means "not resident".
+ *
+ * Exported for unit testing the heuristic; not re-exported from the package barrel.
+ */
+export function isLikelyEvicted(stats: Pick<Stats, 'size' | 'blocks'>): boolean {
+  return process.platform === 'darwin' && stats.size > 0 && stats.blocks === 0;
+}
 
 // ============================================================
 // Session Path Portability
@@ -73,26 +103,43 @@ function normalizeHeaderPermissionModes<T extends SessionHeader>(header: T): T {
   return header;
 }
 
+/** A stored header line as the header readers return it: session paths expanded, permission modes normalized. */
+function parseHeaderLine(line: string, sessionFile: string): SessionHeader {
+  return normalizeHeaderPermissionModes(safeJsonParse(expandSessionPath(line, dirname(sessionFile))) as SessionHeader);
+}
+
 /**
  * Read only the header (first line) from a session.jsonl file.
  * Uses low-level fs to read minimal bytes for fast list loading.
  */
 export function readSessionHeader(sessionFile: string): SessionHeader | null {
+  let fd: number | undefined;
   try {
-    const fd = openSync(sessionFile, 'r');
+    // Skip cloud-evicted files: reading one would block this (often the Electron
+    // main) thread on hydration. statSync is metadata-only and never materializes.
+    if (isLikelyEvicted(statSync(sessionFile))) {
+      debug('[jsonl] Skipping cloud-evicted session header (sync):', sessionFile);
+      return null;
+    }
+
+    fd = openSync(sessionFile, 'r');
     const buffer = Buffer.alloc(8192); // 8KB is plenty for metadata header
     const bytesRead = readSync(fd, buffer, 0, 8192, 0);
-    closeSync(fd);
 
     const content = buffer.toString('utf-8', 0, bytesRead);
     const firstNewline = content.indexOf('\n');
     const firstLine = firstNewline > 0 ? content.slice(0, firstNewline) : content;
 
-    const parsed = safeJsonParse(expandSessionPath(firstLine, dirname(sessionFile))) as SessionHeader;
-    return normalizeHeaderPermissionModes(parsed);
+    return parseHeaderLine(firstLine, sessionFile);
   } catch (error) {
     debug('[jsonl] Failed to read session header:', sessionFile, error);
     return null;
+  } finally {
+    // Always release the descriptor — a throw between openSync and the old
+    // closeSync (e.g. readSync EINTR on a dataless file) used to leak it.
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed / gone */ }
+    }
   }
 }
 
@@ -161,6 +208,126 @@ export function writeSessionJsonl(sessionFile: string, session: StoredSession): 
   // On Windows, rename fails if target exists. Delete first for cross-platform compatibility.
   try { unlinkSync(sessionFile); } catch { /* ignore if doesn't exist */ }
   renameSync(tmpFile, sessionFile);
+}
+
+/** Errors with which Windows refuses to rename over a file another process holds open, or a read-only one. */
+const REPLACE_REFUSED_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EEXIST']);
+
+/**
+ * Move a finished temp file over `target` in one step, so a reader finds the old file or the new
+ * one, never none: a chat whose messages load while its file is missing loads empty, and its next
+ * save drops the transcript. Node and Bun replace an existing file on every platform. Windows can
+ * refuse while another process holds the file open, or when it's read-only; only then is the file
+ * deleted first.
+ */
+async function replaceFile(tmpFile: string, target: string): Promise<void> {
+  try {
+    await rename(tmpFile, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== 'win32' || !code || !REPLACE_REFUSED_CODES.has(code)) throw error;
+    await unlink(target).catch(() => { /* missing, or locked: the rename reports it */ });
+    await rename(tmpFile, target);
+  }
+}
+
+/**
+ * Change fields of a session.jsonl header (line 1) and copy the message lines over byte for byte,
+ * streamed: a metadata change on a session whose messages aren't loaded then neither parses nor
+ * holds its transcript. A key set to `undefined` is removed. The header is patched as stored
+ * (portable paths stay as they are), so patch only fields that hold no paths. Atomic: the new file is
+ * written to a temp file, which then replaces it (`replaceFile`); `beforeReplace` gets the new header,
+ * as the header readers will return it, just before that. Returns false when the file or its header
+ * can't be read; throws when writing fails.
+ *
+ * Callers inside the app go through `sessionPersistenceQueue.patchHeader`, which orders this after
+ * the session's queued writes.
+ */
+export async function rewriteSessionHeader(
+  sessionFile: string,
+  patch: Partial<Record<keyof SessionHeader, unknown>>,
+  beforeReplace?: (header: SessionHeader) => void,
+): Promise<boolean> {
+  let handle: FileHandle;
+  try {
+    handle = await open(sessionFile, 'r');
+  } catch (error) {
+    debug('[jsonl] Failed to open session file for header rewrite:', sessionFile, error);
+    return false;
+  }
+
+  const tmpFile = sessionFile + '.header.tmp';
+  let headerLine: string;
+  try {
+    const stored = await readStoredHeader(handle, sessionFile);
+    if (!stored) return false;
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete stored.header[key];
+      else stored.header[key] = value;
+    }
+    headerLine = JSON.stringify(stored.header);
+    await writeFile(tmpFile, headerLine + '\n', 'utf-8');
+    if (stored.messagesStart !== -1) {
+      // From the handle the header was read from, so the lines belong to that header even if the
+      // file is replaced meanwhile
+      await pipeline(
+        handle.createReadStream({ start: stored.messagesStart, autoClose: false }),
+        createWriteStream(tmpFile, { flags: 'a' }),
+      );
+    }
+  } catch (error) {
+    await unlink(tmpFile).catch(() => { /* never written */ });
+    throw error;
+  } finally {
+    await handle.close().catch(() => { /* already closed */ });
+  }
+
+  try {
+    beforeReplace?.(parseHeaderLine(headerLine, sessionFile));
+    await replaceFile(tmpFile, sessionFile);
+  } catch (error) {
+    // When Windows deleted the file before a rename that still failed, the temp is the only copy left
+    if (existsSync(sessionFile)) await unlink(tmpFile).catch(() => { /* already gone */ });
+    throw error;
+  }
+  return true;
+}
+
+/** The header of an open session file, as stored, and the offset of its first message line (-1: none). */
+async function readStoredHeader(
+  handle: FileHandle,
+  sessionFile: string,
+): Promise<{ header: Record<string, unknown>; messagesStart: number } | null> {
+  const chunks: Buffer[] = [];
+  let messagesStart = -1;
+  try {
+    for (let position = 0; ;) {
+      const chunk = Buffer.alloc(64 * 1024);
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+      if (bytesRead === 0) break;
+      const newline = chunk.subarray(0, bytesRead).indexOf(0x0a);
+      if (newline !== -1) {
+        chunks.push(chunk.subarray(0, newline));
+        messagesStart = position + newline + 1;
+        break;
+      }
+      chunks.push(chunk.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+  } catch (error) {
+    debug('[jsonl] Failed to read session header for rewrite:', sessionFile, error);
+    return null;
+  }
+
+  let header: unknown;
+  try {
+    header = safeJsonParse(Buffer.concat(chunks).toString('utf-8'));
+  } catch (error) {
+    debug('[jsonl] Unreadable session header, not rewritten:', sessionFile, error);
+    return null;
+  }
+  if (!header || typeof header !== 'object' || Array.isArray(header)) return null;
+  return { header: header as Record<string, unknown>, messagesStart };
 }
 
 /**
@@ -238,25 +405,52 @@ function extractPreview(messages: StoredMessage[]): string | undefined {
 }
 
 /**
- * Async version of readSessionHeader for parallel I/O.
- * Uses fs/promises for non-blocking reads.
+ * Async version of readSessionHeader for parallel I/O off the main thread.
+ * Uses fs/promises so reads run on the libuv threadpool.
+ *
+ * Resilience (see #1113): a `stat` pre-check skips cloud-evicted files without
+ * opening them, and the whole operation is wrapped in a per-file timeout
+ * backstop. The inner read never rejects (errors resolve to `null`); if the
+ * backstop fires, the abandoned read still settles and closes its own handle in
+ * the background, so there is no descriptor leak and no unhandled rejection.
  */
-export async function readSessionHeaderAsync(sessionFile: string): Promise<SessionHeader | null> {
-  try {
-    const handle = await open(sessionFile, 'r');
+export async function readSessionHeaderAsync(
+  sessionFile: string,
+  opts?: { timeoutMs?: number },
+): Promise<SessionHeader | null> {
+  const timeoutMs = opts?.timeoutMs ?? SESSION_HEADER_READ_TIMEOUT_MS;
+
+  const read: Promise<SessionHeader | null> = (async () => {
     try {
-      const buffer = Buffer.alloc(8192);
-      const { bytesRead } = await handle.read(buffer, 0, 8192, 0);
-      const content = buffer.toString('utf-8', 0, bytesRead);
-      const firstNewline = content.indexOf('\n');
-      const firstLine = firstNewline > 0 ? content.slice(0, firstNewline) : content;
-      const parsed = safeJsonParse(expandSessionPath(firstLine, dirname(sessionFile))) as SessionHeader;
-      return normalizeHeaderPermissionModes(parsed);
-    } finally {
-      await handle.close();
+      // Skip cloud-evicted files without opening them (see isLikelyEvicted).
+      if (isLikelyEvicted(await stat(sessionFile))) {
+        debug('[jsonl] Skipping cloud-evicted session header (async):', sessionFile);
+        return null;
+      }
+
+      const handle = await open(sessionFile, 'r');
+      try {
+        const buffer = Buffer.alloc(8192);
+        const { bytesRead } = await handle.read(buffer, 0, 8192, 0);
+        const content = buffer.toString('utf-8', 0, bytesRead);
+        const firstNewline = content.indexOf('\n');
+        const firstLine = firstNewline > 0 ? content.slice(0, firstNewline) : content;
+        return parseHeaderLine(firstLine, sessionFile);
+      } finally {
+        await handle.close().catch(() => { /* already closed / gone */ });
+      }
+    } catch (error) {
+      debug('[jsonl] Failed to read session header async:', sessionFile, error);
+      return null;
     }
+  })();
+
+  try {
+    return await withTimeout(read, timeoutMs, `Session header read timed out after ${timeoutMs}ms: ${sessionFile}`);
   } catch (error) {
-    debug('[jsonl] Failed to read session header async:', sessionFile, error);
+    // Backstop fired. `read` keeps running, resolves to null on its own, and
+    // closes its handle — nothing to clean up here beyond logging.
+    debug('[jsonl] Session header read timed out:', sessionFile, error);
     return null;
   }
 }

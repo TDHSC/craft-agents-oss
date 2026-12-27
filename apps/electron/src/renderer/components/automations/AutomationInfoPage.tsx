@@ -7,7 +7,7 @@
 
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import { PauseCircle, AlertCircle, Hash } from 'lucide-react'
+import { PauseCircle, AlertCircle, Hash, ChevronDown } from 'lucide-react'
 import {
   Info_Page,
   Info_Section,
@@ -18,6 +18,14 @@ import {
   Info_HeaderMenu,
 } from '@/components/info'
 import { EditPopover, EditButton, getEditConfig } from '@/components/ui/EditPopover'
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  StyledDropdownMenuContent,
+  StyledDropdownMenuItem,
+  StyledDropdownMenuSeparator,
+} from '@/components/ui/styled-dropdown'
+import { ProjectMenuItems, type SessionMenuProjectOption } from '@/components/app-shell/ProjectMenuItems'
 import { useActiveWorkspace } from '@/context/AppShellContext'
 import { AutomationAvatar } from './AutomationAvatar'
 import { AutomationMenu } from './AutomationMenu'
@@ -41,6 +49,10 @@ export interface AutomationInfoPageProps {
   onDuplicate?: () => void
   onDelete?: () => void
   onReplay?: (automationId: string, event: string) => void
+  /** Workspace projects, for the Project row and menu */
+  projects?: SessionMenuProjectOption[]
+  /** Put the automation's sessions in a project (`null` = no project) */
+  onSetProject?: (projectId: string | null) => void
   className?: string
 }
 
@@ -53,9 +65,12 @@ export function AutomationInfoPage({
   onDuplicate,
   onDelete,
   onReplay,
+  projects = [],
+  onSetProject,
   className,
 }: AutomationInfoPageProps) {
   const { t } = useTranslation()
+  const project = automation.projectId ? projects.find(p => p.id === automation.projectId) : undefined
   const workspace = useActiveWorkspace()
   const nextRuns = automation.cron ? computeNextRuns(automation.cron, 3, automation.timezone) : []
 
@@ -100,6 +115,9 @@ export function AutomationInfoPage({
               onTest={onTest}
               onDuplicate={onDuplicate}
               onDelete={onDelete}
+              projects={projects}
+              projectId={automation.projectId}
+              onSetProject={onSetProject}
             />
           </Info_HeaderMenu>
         }
@@ -113,6 +131,18 @@ export function AutomationInfoPage({
           tagline={automation.summary}
           actions={editActions}
         />
+
+        {/* Not running: the server skipped this entry, or its event never runs */}
+        {automation.issues && (
+          <Info_Alert variant="error" icon={<AlertCircle />}>
+            <Info_Alert.Title>{t('automations.notRunningTitle')}</Info_Alert.Title>
+            <Info_Alert.Description>
+              {automation.issues.map((message, i) => (
+                <span key={i} className="block break-words">{message}</span>
+              ))}
+            </Info_Alert.Description>
+          </Info_Alert>
+        )}
 
         {/* Disabled warning */}
         {!automation.enabled && (
@@ -215,8 +245,11 @@ export function AutomationInfoPage({
           <Info_Table>
             <Info_Table.Row label={t('automations.labelAccessLevel')} value={getPermissionDisplayName(automation.permissionMode)} />
             <Info_Table.Row label={t('automations.labelStatus')}>
-              <Info_Badge color={automation.enabled ? 'success' : 'default'} dot>
-                {automation.enabled ? t('automations.statusActive') : t('automations.statusDisabled')}
+              {/* Enabled is not the same as running: a skipped entry is enabled but never fires */}
+              <Info_Badge color={!automation.enabled ? 'default' : automation.issues ? 'destructive' : 'success'} dot>
+                {!automation.enabled
+                  ? t('automations.statusDisabled')
+                  : automation.issues ? t('automations.notRunning') : t('automations.statusActive')}
               </Info_Badge>
             </Info_Table.Row>
             {automation.labels && automation.labels.length > 0 && (
@@ -225,6 +258,37 @@ export function AutomationInfoPage({
                   {automation.labels.map((l) => (
                     <Info_Badge key={l} color="muted">{l}</Info_Badge>
                   ))}
+                </div>
+              </Info_Table.Row>
+            )}
+            {(automation.projectId || (projects.length > 0 && onSetProject)) && (
+              <Info_Table.Row label={t('automations.labelProject')}>
+                <div className="flex flex-col gap-1">
+                  {projects.length > 0 && onSetProject ? (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger className="inline-flex w-fit items-center gap-1 rounded-xs text-foreground hover:text-accent data-[state=open]:text-accent">
+                        <span>{project?.name ?? (automation.projectId ?? t('automations.noProject'))}</span>
+                        <ChevronDown className="size-3 text-tertiary" aria-hidden />
+                      </DropdownMenuTrigger>
+                      <StyledDropdownMenuContent align="start">
+                        <ProjectMenuItems
+                          projects={projects}
+                          activeProjectId={automation.projectId ?? null}
+                          onSelect={onSetProject}
+                          menu={{ MenuItem: StyledDropdownMenuItem, Separator: StyledDropdownMenuSeparator }}
+                        />
+                      </StyledDropdownMenuContent>
+                    </DropdownMenu>
+                  ) : (
+                    <span>{project?.name ?? automation.projectId}</span>
+                  )}
+                  <span className="text-label-sm text-tertiary">
+                    {automation.projectId && !project
+                      ? t('automations.projectHintMissing')
+                      : automation.projectId
+                        ? t('automations.projectHintBound')
+                        : t('automations.projectHintNone')}
+                  </span>
                 </div>
               </Info_Table.Row>
             )}
@@ -266,6 +330,7 @@ export function AutomationInfoPage({
                 timezone: automation.timezone,
                 permissionMode: automation.permissionMode,
                 labels: automation.labels,
+                projectId: automation.projectId,
                 telegramTopic: automation.telegramTopic,
                 enabled: automation.enabled,
                 actions: automation.actions,

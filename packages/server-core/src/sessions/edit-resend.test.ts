@@ -209,12 +209,14 @@ describe('applyReplaceMessage', () => {
     expect(entry!.options).toEqual({ optimisticMessageId: 'msg-new' })
     expect(managed.messages.map(m => m.id)).toEqual(['u1', 'a1', 'u2', 'a2', 'u3', 'msg-new'])
 
-    // Replaying the queued entry must not try to replace 'q1' a second time.
+    // Replaying the queued entry must not try to replace 'q1' a second time. The replay takes the
+    // idle session's admission slot and sends from there (endAdmission is its first argument).
     const replay = mock(async (..._args: unknown[]) => {})
-    ;(sm as any).sendMessage = replay
+    ;(sm as any).sendAdmittedMessage = replay
+    managed.isProcessing = false
     ;(sm as any).processNextQueuedMessage('s1')
     await new Promise<void>(resolve => setImmediate(resolve))
-    expect(replay.mock.calls[0]?.[4]).toEqual({ optimisticMessageId: 'msg-new' })
+    expect(replay.mock.calls[0]?.[5]).toEqual({ optimisticMessageId: 'msg-new' })
   })
 
   it('rejects unknown, non-user and hidden targets', async () => {

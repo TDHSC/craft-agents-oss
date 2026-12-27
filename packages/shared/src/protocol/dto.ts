@@ -114,6 +114,11 @@ export interface Session {
   projectId?: string
   /** Parent session id — when set, this session is a subtask of the parent (undefined = top-level task) */
   parentSessionId?: string
+  /**
+   * Id of the session this one was branched from (undefined = not a branch). Computed on read
+   * from the persisted `branchFromSessionPath`; the session list nests a branch under its source.
+   */
+  branchFromSessionId?: string
   /** Kanban board column id ('todo' | 'in-progress' | 'done'); independent of sessionStatus */
   kanbanColumn?: string
   /** Tasks Conductor: slug of the task spec this session belongs to. */
@@ -166,6 +171,12 @@ export interface CreateSessionOptions {
   branchFromSessionId?: string
   /** Bind the new session to a workspace project (inherits project's workingDirectory). */
   projectId?: string
+  /**
+   * The child keeps its own project when its parent moves (the session's `projectOverride`).
+   * Only for a child chosen to be in another project than its parent, e.g. a `spawn_session`
+   * that names one; a child without it follows its parent's project.
+   */
+  projectOverride?: boolean
   /** Mark the new session as a subtask of this parent session (undefined = top-level task). */
   parentSessionId?: string
   /** Tasks Conductor: slug of the task spec this session belongs to (orchestrator + child nodes). */
@@ -430,6 +441,8 @@ export interface PermissionModeState {
 // turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
 export type SessionEvent =
   | { type: 'text_discard'; sessionId: string; turnId: string }
+  // Remove these turns' assistant text and these tool calls (a reply the backend took back)
+  | { type: 'messages_retracted'; sessionId: string; turnIds: string[]; toolUseIds: string[] }
   | { type: 'retry'; sessionId: string; phase: 'backoff'; message: string }
   | { type: 'retry'; sessionId: string; phase: 'active' | 'end' }
   | { type: 'text_delta'; sessionId: string; delta: string; turnId?: string }
@@ -448,6 +461,8 @@ export type SessionEvent =
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
   | { type: 'working_directory_changed'; sessionId: string; workingDirectory: string }
   | { type: 'permission_request'; sessionId: string; request: PermissionRequest }
+  // A permission prompt was answered (from any window, the WebUI or a chat binding): drop it everywhere.
+  | { type: 'permission_resolved'; sessionId: string; requestId: string; allowed: boolean }
   | { type: 'credential_request'; sessionId: string; request: CredentialRequest }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
   | { type: 'plan_submitted'; sessionId: string; message: Message }
@@ -540,14 +555,22 @@ export type SessionCommand =
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }
   | { type: 'setLabels'; labels: string[] }
-  | { type: 'setProjectId'; projectId: string | null }
+  /**
+   * Move the session and `additionalSessionIds` (same workspace, at most
+   * MAX_PROJECT_MOVE_SESSIONS in all) to a project, `null` = no project; the chats nested under
+   * them follow unless one keeps its own project. Returns a `ProjectMoveResult`; an older server
+   * returns nothing and moves only the session itself.
+   */
+  | { type: 'setProjectId'; projectId: string | null; additionalSessionIds?: string[] }
+  /** Put chats back as a `ProjectMoveResult` found them (Undo): exactly these, nothing follows. Returns a `ProjectMoveResult`. */
+  | { type: 'restoreProjectIds'; sessions: SessionProjectState[] }
   | { type: 'setKanbanColumn'; column: string | null }
   | { type: 'showInFinder' }
   | { type: 'shareToViewer' }
   | { type: 'updateShare' }
   | { type: 'revokeShare' }
   | { type: 'refreshTitle' }
-  | { type: 'setConnection'; connectionSlug: string }
+  | { type: 'setConnection'; connectionSlug: string; switchAccount?: boolean }
   | { type: 'setPendingPlanExecution'; planPath: string; draftInputSnapshot?: string }
   | { type: 'markCompactionComplete' }
   | { type: 'markPendingPlanExecutionDispatched' }
@@ -555,6 +578,28 @@ export type SessionCommand =
   | { type: 'addAnnotation'; messageId: string; annotation: AnnotationV1 }
   | { type: 'removeAnnotation'; messageId: string; annotationId: string }
   | { type: 'updateAnnotation'; messageId: string; annotationId: string; patch: Partial<AnnotationV1> }
+
+/** Most chats one `setProjectId` or `restoreProjectIds` command names; clients split a bigger selection. */
+export const MAX_PROJECT_MOVE_SESSIONS = 500
+
+/** A chat's project binding: `projectOverride` = it keeps that project when its parent moves. */
+export interface SessionProjectState {
+  id: string
+  projectId: string | null
+  projectOverride: boolean
+}
+
+/** A chat a project move changed, with its binding before the move (what Undo restores). */
+export interface ProjectMoveEntry {
+  id: string
+  previousProjectId: string | null
+  previousOverride: boolean
+}
+
+/** What `setProjectId` and `restoreProjectIds` changed: only chats whose binding differs afterwards. */
+export interface ProjectMoveResult {
+  moved: ProjectMoveEntry[]
+}
 
 export interface NewChatActionParams {
   input?: string
@@ -706,6 +751,12 @@ export interface TestLlmConnectionParams {
 export interface TestLlmConnectionResult {
   success: boolean
   error?: string
+  /**
+   * Set when the test passed on another model than the provider default it started with
+   * (no model was given and the key can't use the default). The setup saves it as the
+   * connection's default model.
+   */
+  model?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -874,6 +925,8 @@ export interface TestAutomationPayload {
   labels?: string[]
   /** Forwarded from the matcher; routes test-run sessions into a Telegram topic when paired. */
   telegramTopic?: string
+  /** Forwarded from the matcher; test-run sessions join the automation's project. */
+  projectId?: string
 }
 
 export type TestAutomationActionResult =
@@ -884,6 +937,15 @@ export type TestAutomationActionResult =
 export interface TestAutomationResult {
   actions: TestAutomationActionResult[]
 }
+
+export type { AutomationLoadIssue } from '../automations/types'
+
+/**
+ * `automations:get` returns the raw automations.json with this key added: the
+ * automations that will not run, and why — computed with the same lenient load
+ * the runtime uses, so the screen and the runtime agree. Older clients ignore it.
+ */
+export const AUTOMATIONS_LOAD_ISSUES_KEY = '_loadIssues'
 
 // ---------------------------------------------------------------------------
 // Window types

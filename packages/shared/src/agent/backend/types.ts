@@ -197,6 +197,14 @@ export interface CoreBackendConfig {
   envOverrides?: Record<string, string>;
 
   /**
+   * Claude only: the credentials and endpoint of an agent that never runs postInit (the Settings
+   * connection test). Its CLI starts with them and without any Claude auth variable from
+   * process.env (`buildClaudeSubprocessEnv`); postInit replaces them with what it resolves, plus
+   * the connection's mini model, and never writes them to process.env.
+   */
+  connectionEnv?: Record<string, string>;
+
+  /**
    * Centralized MCP client pool for source tool execution.
    * Owns all MCP source connections in the main process.
    */
@@ -293,6 +301,12 @@ export interface ChatOptions {
   /** Override thinking level for this message only */
   thinkingOverride?: ThinkingLevel;
   /**
+   * Context about the session, on the turns the host picks (a task session's spec: once, and
+   * again after it changes). The model sees it before the message; like `turnContext` it is not
+   * part of the stored message or of the resend after a source activation.
+   */
+  sessionContext?: string;
+  /**
    * Transient host guidance for this turn only (an interruption notice, a
    * decision-model suggestion). The model sees it after the message; it is not
    * part of the stored message or of the resend after a source activation.
@@ -340,6 +354,21 @@ export interface RedirectMetadata {
 
 export interface PendingSteer extends RedirectMetadata {
   message: string;
+}
+
+/**
+ * Session state an agent keeps only in memory, handed to the session's next agent when the host
+ * replaces it (an idle release, a runtime restart, an account switch). The next agent resumes the
+ * same conversation, so the user's "Always Allow" answers and what the model has already been told
+ * about sources still hold. Never persisted: an app restart starts clean.
+ */
+export interface AgentCarryOverState {
+  /** "Always Allow" command keys (PermissionManager.remember). */
+  alwaysAllowedCommands: string[];
+  /** "Always Allow" network domains. */
+  alwaysAllowedDomains: string[];
+  /** Sources already introduced to the model (SourceManager seen markers). */
+  seenSources: { known: string[]; featuresShown: string[] };
 }
 
 export interface AgentBackend {
@@ -551,6 +580,12 @@ export interface AgentBackend {
 
   /** Whether this backend supports session branching */
   readonly supportsBranching: boolean;
+
+  /** In-memory session state for the agent that replaces this one (see AgentCarryOverState). */
+  getCarryOverState?(): AgentCarryOverState;
+
+  /** Take over the state the session's previous agent returned from getCarryOverState(). */
+  restoreCarryOverState?(state: AgentCarryOverState): void;
 
   // ============================================================
   // Source Management

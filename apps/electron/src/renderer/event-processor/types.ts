@@ -10,6 +10,7 @@ import type { Session, SessionEvent, Message, PermissionRequest, CredentialReque
 /** Explicit SDK retry boundaries; keep their transport shape authoritative. */
 export type TextDiscardEvent = Extract<SessionEvent, { type: 'text_discard' }>
 export type RetryEvent = Extract<SessionEvent, { type: 'retry' }>
+export type MessagesRetractedEvent = Extract<SessionEvent, { type: 'messages_retracted' }>
 
 /**
  * Streaming state for a session - replaces streamingTextRef
@@ -133,6 +134,16 @@ export interface PermissionRequestEvent {
   type: 'permission_request'
   sessionId: string
   request: PermissionRequest
+}
+
+/**
+ * A permission prompt was answered (in any window, the WebUI or a chat binding)
+ */
+export interface PermissionResolvedEvent {
+  type: 'permission_resolved'
+  sessionId: string
+  requestId: string
+  allowed: boolean
 }
 
 /**
@@ -553,6 +564,7 @@ export interface UsageUpdateEvent {
  */
 export type AgentEvent =
   | TextDiscardEvent
+  | MessagesRetractedEvent
   | RetryEvent
   | TextDeltaEvent
   | TextCompleteEvent
@@ -562,6 +574,7 @@ export type AgentEvent =
   | ErrorEvent
   | TypedErrorEvent
   | PermissionRequestEvent
+  | PermissionResolvedEvent
   | CredentialRequestEvent
   | SourcesChangedEvent
   | CodingModeChangedEvent
@@ -607,6 +620,7 @@ export type AgentEvent =
  */
 export type Effect =
   | { type: 'permission_request'; request: PermissionRequest }
+  | { type: 'permission_resolved'; requestId: string }
   | { type: 'credential_request'; request: CredentialRequest }
   | { type: 'generate_title'; sessionId: string; userMessage: string }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }

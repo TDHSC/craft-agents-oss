@@ -14,6 +14,8 @@ import {
   getMiniModel,
   mergeModelEntries,
   toCustomModelOverrides,
+  preferredModelRank,
+  sortPiModelsByPreference,
 } from '../llm-connections'
 import type { ModelDefinition } from '../models'
 import { ANTHROPIC_MODELS, getModelDisplayName, getModelContextWindow, getModelShortName, isClaudeModel, normalizeDeprecatedModelId } from '../models'
@@ -106,6 +108,17 @@ describe('getDefaultModelForConnection', () => {
     }
   })
 
+  // craft-agents-oss#1191: the Google default was gemini-2.5-flash, shut down on 2026-12-01,
+  // so the setup test failed with "Model not found".
+  it('Google AI Studio starts on a current Gemini model and never lists the shut-down 2.5 Flash/Pro', () => {
+    const ids = getDefaultModelsForConnection('pi', 'google').map(m => typeof m === 'string' ? m : m.id)
+    expect(getDefaultModelForConnection('pi', 'google')).toBe('pi/gemini-4-hydrogen')
+    expect(ids.slice(0, 3)).toEqual(['pi/gemini-4-hydrogen', 'pi/gemini-4-carbon', 'pi/gemini-4-neon'])
+    expect(ids).not.toContain('pi/gemini-2.5-flash')
+    expect(ids).not.toContain('pi/gemini-2.5-pro')
+    expect(getMiniModel({ providerType: 'pi', piAuthProvider: 'google', models: ids })).toBe('pi/gemini-3.5-flash-lite')
+  })
+
   it('Pi openai default is in its own model list', () => {
     const defaultModel = getDefaultModelForConnection('pi', 'openai')
     const models = getDefaultModelsForConnection('pi', 'openai')
@@ -113,13 +126,68 @@ describe('getDefaultModelForConnection', () => {
     expect(modelIds).toContain(defaultModel)
   })
 
-  it('Pi openai and openai-codex default to GPT-6 Astra with GPT-6.1 Sol ranked next', () => {
-    for (const provider of ['openai', 'openai-codex'] as const) {
-      const ids = getDefaultModelsForConnection('pi', provider).map(m => typeof m === 'string' ? m : m.id)
-      expect(ids[0]).toBe('pi/gpt-6-astra')
-      expect(ids[1]).toBe('pi/gpt-6.1-sol')
-      expect(ids[2]).toBe('pi/gpt-5.6-sol')
-      expect(getDefaultModelForConnection('pi', provider)).toBe('pi/gpt-6-astra')
+  it('Pi openai defaults to GPT-6.3 Astra, then GPT-6.2 Sol and the previous generation', () => {
+    const ids = getDefaultModelsForConnection('pi', 'openai').map(m => typeof m === 'string' ? m : m.id)
+    expect(ids.slice(0, 8)).toEqual(['pi/gpt-6.3-astra', 'pi/gpt-6.2-sol', 'pi/gpt-6.2-astra', 'pi/gpt-6-astra', 'pi/gpt-6.1-sol', 'pi/gpt-6.1-terra', 'pi/gpt-6-sol', 'pi/gpt-6-luna'])
+    expect(getDefaultModelForConnection('pi', 'openai')).toBe('pi/gpt-6.3-astra')
+  })
+
+  // Pi 1.10 lists GPT-6.3 Astra for ChatGPT accounts, but the ChatGPT backend refuses it
+  // ("not supported when using Codex with a ChatGPT account", live, 2026-12-16).
+  it('Pi openai-codex stays on GPT-6.2 Astra and lists GPT-6.3 Astra last', () => {
+    const ids = getDefaultModelsForConnection('pi', 'openai-codex').map(m => typeof m === 'string' ? m : m.id)
+    expect(ids.slice(0, 7)).toEqual(['pi/gpt-6.2-astra', 'pi/gpt-6.2-sol', 'pi/gpt-6-astra', 'pi/gpt-6.1-sol', 'pi/gpt-6.1-terra', 'pi/gpt-6-sol', 'pi/gpt-6-luna'])
+    expect(getDefaultModelForConnection('pi', 'openai-codex')).toBe('pi/gpt-6.2-astra')
+    expect(ids.at(-1)).toBe('pi/gpt-6.3-astra')
+  })
+
+  // Pi 1.10 lists `gpt-6.2-astra-healthcare` and friends for OpenAI API keys. Any `{id}-*`
+  // used to take the rank of `{id}`, which put them (and gpt-5-pro, gpt-4o-mini, …) among
+  // the current models at the top of the model menu.
+  it('ranks dated snapshots as their model, and other variants as different models', () => {
+    const openai = PI_PREFERRED_DEFAULTS.openai!
+    expect(preferredModelRank('pi/gpt-4o-2024-08-06', openai)).toBe(openai.indexOf('gpt-4o'))
+    expect(preferredModelRank('claude-haiku-4-5-20251001', PI_PREFERRED_DEFAULTS.anthropic!))
+      .toBe(PI_PREFERRED_DEFAULTS.anthropic!.indexOf('claude-haiku-4-5'))
+    expect(preferredModelRank('pi/us.anthropic.claude-haiku-4-5-20251001-v1:0', PI_PREFERRED_DEFAULTS['amazon-bedrock']!))
+      .toBe(PI_PREFERRED_DEFAULTS['amazon-bedrock']!.indexOf('claude-haiku-4-5'))
+    for (const variant of ['pi/gpt-6.2-astra-healthcare', 'pi/gpt-6-astra-healthcare', 'pi/gpt-5-pro', 'pi/gpt-5.5-pro', 'pi/gpt-4o-mini', 'pi/o3-pro']) {
+      expect({ variant, rank: preferredModelRank(variant, openai) }).toEqual({ variant, rank: -1 })
+    }
+    const ids = getDefaultModelsForConnection('pi', 'openai').map(m => typeof m === 'string' ? m : m.id)
+    const lastPreferred = Math.max(...ids.map((id, i) => (preferredModelRank(id, openai) >= 0 ? i : -1)))
+    expect(ids.indexOf('pi/gpt-6.2-astra-healthcare')).toBeGreaterThan(lastPreferred)
+  })
+
+  // A catalog change can make every preferred id miss (Pi 1.6 dropped gpt-5-mini from
+  // GitHub Copilot, the only model the old 'gpt-5' entry matched there), and the default
+  // then silently falls back to the catalog's first model.
+  it('every Pi provider with preferred defaults picks one of them', () => {
+    for (const [provider, preferred] of Object.entries(PI_PREFERRED_DEFAULTS)) {
+      const bare = getDefaultModelForConnection('pi', provider).slice('pi/'.length)
+      const matches = [bare, fromBedrockNativeId(bare)].some(candidate =>
+        preferred.some(p => candidate === p || candidate.startsWith(`${p}-`)))
+      expect({ provider, matches }).toEqual({ provider, matches: true })
+    }
+    expect(getDefaultModelForConnection('pi', 'github-copilot')).toBe('pi/claude-sonnet-5.5')
+  })
+
+  it('sorts a live model list (Copilot API order) by preference, keeping the order of the rest', () => {
+    const live = ['pi/claude-fable-5', 'pi/grok-4.7', 'pi/gpt-6.1-sol', 'pi/gemini-4-argon', 'pi/claude-sonnet-5.5'].map(id => ({ id }))
+    expect(sortPiModelsByPreference(live, 'github-copilot').map(m => m.id))
+      .toEqual(['pi/claude-sonnet-5.5', 'pi/gpt-6.1-sol', 'pi/claude-fable-5', 'pi/grok-4.7', 'pi/gemini-4-argon'])
+    expect(live[0]!.id).toBe('pi/claude-fable-5')
+    expect(sortPiModelsByPreference(live, 'provider-without-preferences')).toEqual(live)
+  })
+
+  it('Pi OpenAI EU/US presets get the OpenAI models, default and mini model', () => {
+    const openAiIds = getDefaultModelsForConnection('pi', 'openai').map(m => typeof m === 'string' ? m : m.id)
+    for (const provider of ['openai-eu', 'openai-us'] as const) {
+      const models = getDefaultModelsForConnection('pi', provider)
+      expect(models.map(m => typeof m === 'string' ? m : m.id)).toEqual(openAiIds)
+      expect(getDefaultModelForConnection('pi', provider)).toBe('pi/gpt-6.3-astra')
+      const connection = { slug: provider, name: provider, providerType: 'pi', authType: 'api_key', piAuthProvider: provider, models } as const
+      expect(getMiniModel(connection as never)).toBe(getMiniModel({ ...connection, piAuthProvider: 'openai' } as never))
     }
   })
 
@@ -461,6 +529,45 @@ describe('Claude Fable 5.1', () => {
 })
 
 // ============================================================
+// Claude Fable 5.2 registration (Claude Agent SDK path)
+// ============================================================
+
+describe('Claude Fable 5.2', () => {
+  it('is registered as an Anthropic model with the expected metadata', () => {
+    const fable = ANTHROPIC_MODELS.find(m => m.id === 'claude-fable-5-2')
+    expect(fable).toBeDefined()
+    expect(fable!.provider).toBe('anthropic')
+    expect(fable!.name).toBe('Fable 5.2')
+    expect(fable!.shortName).toBe('Fable')
+    expect(fable!.contextWindow).toBe(1_000_000)
+    expect(fable!.descriptionKey).toBe('model.fableDesc')
+    expect(getModelDisplayName('claude-fable-5-2')).toBe('Fable 5.2')
+    expect(getModelContextWindow('claude-fable-5-2')).toBe(1_000_000)
+  })
+
+  it('is listed before Fable 5.1 so the newest Fable wins shortName resolution', () => {
+    const ids = ANTHROPIC_MODELS.map(m => m.id)
+    expect(ids.indexOf('claude-fable-5-2')).toBeGreaterThanOrEqual(0)
+    expect(ids.indexOf('claude-fable-5-2')).toBeLessThan(ids.indexOf('claude-fable-5-1'))
+  })
+
+  it('does NOT become the Anthropic default (Opus 5.5 is the default)', () => {
+    expect(getDefaultModelForConnection('anthropic')).toBe('claude-opus-5-5')
+  })
+
+  it('round-trips through the Bedrock inference-profile mapping without crossing 5.1', () => {
+    expect(toBedrockNativeId('claude-fable-5-2')).toBe('us.anthropic.claude-fable-5-2')
+    expect(toBedrockNativeId('claude-fable-5-2', 'eu')).toBe('eu.anthropic.claude-fable-5-2')
+    expect(fromBedrockNativeId('us.anthropic.claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(fromBedrockNativeId('eu.anthropic.claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(fromBedrockNativeId('global.anthropic.claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(fromBedrockNativeId('anthropic.claude-fable-5-2')).toBe('claude-fable-5-2')
+    expect(getModelDisplayName('us.anthropic.claude-fable-5-2')).toBe('Fable 5.2')
+    expect(fromBedrockNativeId('us.anthropic.claude-fable-5-1')).toBe('claude-fable-5-1')
+  })
+})
+
+// ============================================================
 // Claude Opus 5.5 (new default) and Opus 5 registration
 // ============================================================
 
@@ -573,7 +680,7 @@ describe('getMiniModel', () => {
   })
 
   it('keeps the keyword search (whole tokens: "gemini" is not "mini") for other providers and Anthropic connections', () => {
-    expect(getMiniModel({ providerType: 'pi', piAuthProvider: 'google', models: ['pi/gemini-2.5-pro', 'pi/gemini-2.5-flash'] })).toBe('pi/gemini-2.5-flash')
+    expect(getMiniModel({ providerType: 'pi', piAuthProvider: 'openrouter', models: ['pi/google/gemini-4-carbon', 'pi/google/gemini-3.8-flash'] })).toBe('pi/google/gemini-3.8-flash')
     expect(getMiniModel({ providerType: 'anthropic', models: ['claude-opus-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001'] })).toBe('claude-haiku-5-5')
   })
 

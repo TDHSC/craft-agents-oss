@@ -74,7 +74,7 @@ const machineId = createHash('sha256').update(hostname() + homedir()).digest('he
 Sentry.setUser({ id: machineId })
 
 import { join, delimiter } from 'path'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync } from 'fs'
 import { RPC_CHANNELS } from '@craft-agent/shared/protocol'
 import { SessionManager, setSessionPlatform, setSessionRuntimeHooks } from '@craft-agent/server-core/sessions'
 import { PageThumbnailer } from './page-thumbnailer'
@@ -84,6 +84,7 @@ import type { PlatformServices } from '../runtime/platform'
 import { createElectronPlatform } from './platform'
 import type { HandlerDeps } from './handlers/handler-deps'
 import { bootstrapServer, releaseServerLock } from '@craft-agent/server-core/bootstrap'
+import { loadServerTls } from '@craft-agent/server-core/transport/tls'
 import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@craft-agent/messaging-gateway'
 import { getCredentialManager } from '@craft-agent/shared/credentials'
 import { initModelRefreshService, getModelRefreshService, setFetcherPlatform } from '@craft-agent/server-core/model-fetchers'
@@ -101,6 +102,7 @@ import { setBundledAssetsRoot } from '@craft-agent/shared/utils'
 import { initializeBackendHostRuntime } from '@craft-agent/shared/agent/backend'
 import { setPowerShellValidatorRoot } from '@craft-agent/shared/agent'
 import { handleDeepLink } from './deep-link'
+import { initCrafty, type CraftyController } from './crafty'
 import { BrowserPaneManager } from './browser-pane-manager'
 import { OAuthFlowStore } from '@craft-agent/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
@@ -206,6 +208,7 @@ let browserPaneManager: BrowserPaneManager | null = null
 let oauthFlowStore: OAuthFlowStore | null = null
 let moduleSink: EventSink | null = null
 let moduleClientResolver: ((webContentsId: number) => string | undefined) | null = null
+let craftyController: CraftyController | null = null
 
 // Messaging gateway: the bootstrap handle is created once sessionManager is
 // available (inside createHandlerDeps) and populated with the WS publisher
@@ -490,7 +493,10 @@ app.whenReady().then(async () => {
       e.returnValue = e.sender.id
     })
     ipcMain.on('__get-workspace-id', (e) => {
-      e.returnValue = windowManager?.getWorkspaceForWindow(e.sender.id) ?? ''
+      // The Crafty window isn't a managed window; its controller names its target workspace.
+      e.returnValue = windowManager?.getWorkspaceForWindow(e.sender.id)
+        ?? craftyController?.workspaceForWebContents(e.sender.id)
+        ?? ''
     })
 
     // Transport diagnostics bridge — preload reports remote WS connection state changes
@@ -590,29 +596,29 @@ app.whenReady().then(async () => {
       const embeddedServerConfig = getServerConfig()
       const serverModeEnabled = embeddedServerConfig.enabled && !isClientOnly
 
+      // TLS for remote clients. A certificate pair that can't be used keeps the server on this
+      // computer: no cleartext network listener in its place, and no startup failure that leaves
+      // no window (OSS #1201).
+      const serverTls = serverModeEnabled
+        ? loadServerTls(embeddedServerConfig.tlsCertPath, embeddedServerConfig.tlsKeyPath)
+        : { status: 'off' as const }
+      const tls = serverTls.status === 'ok' ? serverTls.tls : undefined
+      if (serverTls.status === 'ok') {
+        mainLog.info('[server-mode] TLS enabled')
+      } else if (serverTls.status === 'error') {
+        mainLog.error(`[server-mode] TLS certificate not usable, accepting connections from this computer only: ${serverTls.error}`)
+      }
+
       // Derive host/port/token from server config (or env overrides)
       const serverToken = serverModeEnabled && embeddedServerConfig.token
         ? embeddedServerConfig.token
         : randomUUID()
-      const rpcHost = process.env.CRAFT_RPC_HOST
-        ?? (serverModeEnabled ? '0.0.0.0' : '127.0.0.1')
+      const rpcHost = serverTls.status === 'error'
+        ? '127.0.0.1'
+        : process.env.CRAFT_RPC_HOST ?? (serverModeEnabled ? '0.0.0.0' : '127.0.0.1')
       const rpcPort = process.env.CRAFT_RPC_PORT
         ? parseInt(process.env.CRAFT_RPC_PORT, 10)
         : (serverModeEnabled ? embeddedServerConfig.port : 0)
-
-      // Load TLS certificates if configured
-      let tls: import('@craft-agent/server-core/transport').WsRpcTlsOptions | undefined
-      if (serverModeEnabled && embeddedServerConfig.tlsCertPath && embeddedServerConfig.tlsKeyPath) {
-        try {
-          tls = {
-            cert: readFileSync(embeddedServerConfig.tlsCertPath),
-            key: readFileSync(embeddedServerConfig.tlsKeyPath),
-          }
-          mainLog.info('[server-mode] TLS enabled')
-        } catch (err) {
-          mainLog.error('[server-mode] Failed to load TLS certificates:', err)
-        }
-      }
 
       if (serverModeEnabled) {
         mainLog.info(`[server-mode] Enabled — binding ${rpcHost}:${rpcPort}${tls ? ' (TLS)' : ''}`)
@@ -624,6 +630,8 @@ app.whenReady().then(async () => {
         rpcHost,
         rpcPort,
         tls,
+        // The windows' preload connects with plain ws://127.0.0.1 (__get-ws-port below)
+        localWsClients: !isHeadless,
         bundledAssetsRoot: __dirname,
         serverId: 'local',
         serverVersion: app.getVersion(),
@@ -943,13 +951,17 @@ app.whenReady().then(async () => {
       })
 
       ipcMain.on('__get-ws-port', (e) => {
-        e.returnValue = instance.port
+        // Not `port`: with TLS (or another host) the network listener can't take the window's ws://127.0.0.1
+        e.returnValue = instance.localPort
       })
       ipcMain.on('__get-ws-token', (e) => {
         e.returnValue = instance.token
       })
       ipcMain.on('__get-workspace-remote-config', (e) => {
+        // As for __get-workspace-id: the Crafty window isn't a managed window, its controller names
+        // its workspace, so its preload connects to a remote workspace's server like a main window's
         const wsId = windowManager?.getWorkspaceForWindow(e.sender.id)
+          || craftyController?.workspaceForWebContents(e.sender.id)
         if (!wsId) { e.returnValue = null; return }
         const ws = getWorkspaceByNameOrId(wsId)
         e.returnValue = ws?.remoteServer ?? null
@@ -976,12 +988,10 @@ app.whenReady().then(async () => {
         if (cfg.port < 1024 || cfg.port > 65535) {
           throw new Error(`Port must be between 1024 and 65535, got ${cfg.port}`)
         }
-        // Validate cert/key files exist if provided
-        if (cfg.tlsCertPath && !existsSync(cfg.tlsCertPath)) {
-          throw new Error(`Certificate file not found: ${cfg.tlsCertPath}`)
-        }
-        if (cfg.tlsKeyPath && !existsSync(cfg.tlsKeyPath)) {
-          throw new Error(`Private key file not found: ${cfg.tlsKeyPath}`)
+        // Refuse a certificate pair the server couldn't use: it would keep the server off the network
+        const tlsCheck = loadServerTls(cfg.tlsCertPath, cfg.tlsKeyPath)
+        if (tlsCheck.status === 'error') {
+          throw new Error(tlsCheck.error)
         }
         setConfig(cfg)
       })
@@ -1061,6 +1071,33 @@ app.whenReady().then(async () => {
     // In headless mode the server runs without any UI — skip window creation.
     if (!isHeadless) {
       await createInitialWindows()
+    }
+
+    // Crafty (spike): the system-wide helper, macOS desktop only. Registers its IPC either way so
+    // Settings can show why it's unavailable; starts only when its setting is on.
+    if (!isHeadless && process.platform === 'darwin') {
+      craftyController = initCrafty({
+        windowManager: windows,
+        sessionManager,
+        openSession: async (workspaceId, sessionId) => {
+          // A click in Crafty, whose window never activates Craft: bring Craft in front of the app you were in
+          app.focus({ steal: true })
+          const url = `${DEEPLINK_SCHEME}://workspace/${workspaceId}/allSessions/session/${sessionId}`
+          const result = await handleDeepLink(url, windows, moduleSink ?? undefined, moduleClientResolver ?? undefined)
+          if (!result.success) mainLog.warn('[crafty] could not open the session', { sessionId, error: result.error })
+        },
+        openCraft: async (workspaceId) => {
+          const window = workspaceId ? windows.focusOrCreateWindow(workspaceId) : windows.getLastActiveWindow()
+          if (!window || window.isDestroyed()) {
+            mainLog.warn('[crafty] no Craft window to open', { workspaceId })
+            return
+          }
+          if (window.isMinimized()) window.restore()
+          app.focus({ steal: true })
+          window.show()
+          window.focus()
+        },
+      })
     }
 
     // Run credential health check at startup to detect issues early
@@ -1237,6 +1274,9 @@ async function performQuitCleanup(): Promise<void> {
     // Clean up SessionManager resources (file watchers, timers, etc.)
     sessionManager.cleanup()
   }
+
+  // Release Crafty's global shortcut, window and native host
+  craftyController?.dispose()
 
   // Clean up browser pane instances
   if (browserPaneManager) {

@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'fs/promises'
 import { join } from 'path'
-import { RPC_CHANNELS } from '@craft-agent/shared/protocol'
+import { RPC_CHANNELS, AUTOMATIONS_LOAD_ISSUES_KEY } from '@craft-agent/shared/protocol'
 import { getWorkspaceByNameOrId } from '@craft-agent/shared/config'
 import { appendAutomationHistoryEntry } from '@craft-agent/shared/automations/history-store'
 import { AUTOMATION_HISTORY_MAX_RUNS_PER_MATCHER } from '@craft-agent/shared/automations/constants'
@@ -54,10 +54,42 @@ async function withAutomationMatcher(workspaceId: string, eventName: string, mat
   })
 }
 
+/**
+ * Remove a deleted project from every automation that names it, so their runs stop
+ * pointing at nothing. Edits the raw JSON (every other field stays as written) under the
+ * same per-workspace lock as the automation RPCs. A missing or unparsable automations.json
+ * is left alone. Returns how many automations changed.
+ */
+export async function unbindProjectFromAutomations(workspaceRootPath: string, projectId: string): Promise<number> {
+  return withConfigMutex(workspaceRootPath, async () => {
+    const { resolveAutomationsConfigPath } = await import('@craft-agent/shared/automations/resolve-config-path')
+    const configPath = resolveAutomationsConfigPath(workspaceRootPath)
+    let config: AutomationsConfigJson
+    try {
+      config = JSON.parse(await readFile(configPath, 'utf-8'))
+    } catch {
+      return 0
+    }
+    let changed = 0
+    for (const matchers of Object.values(config.automations ?? {})) {
+      if (!Array.isArray(matchers)) continue
+      for (const matcher of matchers) {
+        if (matcher && typeof matcher === 'object' && matcher.projectId === projectId) {
+          delete matcher.projectId
+          changed++
+        }
+      }
+    }
+    if (changed > 0) await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', 'utf-8')
+    return changed
+  })
+}
+
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.automations.GET,
   RPC_CHANNELS.automations.TEST,
   RPC_CHANNELS.automations.SET_ENABLED,
+  RPC_CHANNELS.automations.SET_PROJECT,
   RPC_CHANNELS.automations.DUPLICATE,
   RPC_CHANNELS.automations.DELETE,
   RPC_CHANNELS.automations.GET_HISTORY,
@@ -81,10 +113,26 @@ export function registerAutomationsHandlers(server: RpcServer, deps: HandlerDeps
       const configPath = resolveAutomationsConfigPath(workspace.rootPath)
       log.info(`AUTOMATIONS_GET: Reading config from: ${configPath}`)
       const content = await readFile(configPath, 'utf-8')
-      const parsed = JSON.parse(content)
-      const eventCount = parsed?.automations ? Object.keys(parsed.automations).length : 0
-      log.info(`AUTOMATIONS_GET: Loaded ${eventCount} event type(s) from ${configPath}`)
-      return parsed
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(content)
+      } catch (parseError) {
+        // Show why on the Automations screen instead of an unexplained empty list.
+        const message = parseError instanceof Error ? parseError.message : String(parseError)
+        log.warn(`AUTOMATIONS_GET: ${configPath} is not valid JSON: ${message}`)
+        return { automations: {}, [AUTOMATIONS_LOAD_ISSUES_KEY]: [{ messages: [`automations.json is not valid JSON: ${message}`] }] }
+      }
+      // The raw config is what the screen lists; the same lenient load the runtime
+      // uses says which entries won't run and why, so the two always agree.
+      const { loadAutomationsConfigLenient } = await import('@craft-agent/shared/automations')
+      const { issues } = loadAutomationsConfigLenient(parsed)
+      const raw = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : { automations: {} }
+      const eventMap = raw.automations
+      const eventCount = eventMap && typeof eventMap === 'object' ? Object.keys(eventMap).length : 0
+      log.info(`AUTOMATIONS_GET: Loaded ${eventCount} event type(s) from ${configPath}${issues.length > 0 ? `, ${issues.length} will not run` : ''}`)
+      return { ...raw, [AUTOMATIONS_LOAD_ISSUES_KEY]: issues }
     } catch (error) {
       if (error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT') {
         log.info(`AUTOMATIONS_GET: No automations.json found for workspace ${workspaceId}`)
@@ -191,6 +239,7 @@ export function registerAutomationsHandlers(server: RpcServer, deps: HandlerDeps
           workspaceRootPath: workspace.rootPath,
           prompt: action.prompt,
           labels: payload.labels,
+          projectId: payload.projectId,
           permissionMode: payload.permissionMode,
           mentions: references.mentions,
           llmConnection: action.llmConnection,
@@ -249,6 +298,25 @@ export function registerAutomationsHandlers(server: RpcServer, deps: HandlerDeps
         delete matchers[idx].enabled
       } else {
         matchers[idx].enabled = false
+      }
+    })
+  })
+
+  // Put an automation's sessions in a project (`null` takes it out of its project)
+  server.handle(RPC_CHANNELS.automations.SET_PROJECT, async (_ctx, workspaceId: string, eventName: string, matcherIndex: number, projectId: string | null) => {
+    // Anything but an id or null would be written as is, and fail the automation's validation
+    if (projectId !== null && (typeof projectId !== 'string' || !projectId.trim())) throw new Error('Invalid project id')
+    if (projectId) {
+      const workspace = getWorkspaceByNameOrId(workspaceId)
+      if (!workspace) throw new Error('Workspace not found')
+      const { loadProjectById } = await import('@craft-agent/shared/projects')
+      if (!loadProjectById(workspace.rootPath, projectId)) throw new Error(`Project not found: ${projectId}`)
+    }
+    await withAutomationMatcher(workspaceId, eventName, matcherIndex, (matchers, idx) => {
+      if (projectId) {
+        matchers[idx].projectId = projectId
+      } else {
+        delete matchers[idx].projectId
       }
     })
   })
