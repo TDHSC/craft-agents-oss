@@ -146,6 +146,27 @@ describe('Pi session rebuilds', () => {
     expect(contextTexts(branchPath)).toEqual(['Parent question', 'Answer the branch starts from']);
   }, WAIT_MS * 3);
 
+  it('keeps an edit-and-resend rewind when the session is built again', async () => {
+    const rewound = async (name: string, anchor: 'first-answer' | null) => {
+      const sessionPath = join(scratchDir, name);
+      const earlier = SessionManager.continueRecent(scratchDir, join(sessionPath, '.pi-sessions'));
+      earlier.appendMessage(user('First question'));
+      const firstAnswer = earlier.appendMessage(assistant('First answer') as never);
+      earlier.appendMessage(user('Question that gets edited'));
+      earlier.appendMessage(assistant('Discarded answer') as never);
+
+      const server = new Server();
+      server.send(init(sessionPath));
+      server.send({ type: 'rewind_to_turn', id: 'r1', anchorId: anchor && firstAnswer });
+      await server.waitFor('"type":"rewind_to_turn_result","id":"r1","success":true');
+      server.stop();
+      return contextTexts(sessionPath);
+    };
+
+    expect(await rewound('edit-second', 'first-answer')).toEqual(['First question', 'First answer']);
+    expect(await rewound('edit-first', null)).toEqual([]);
+  }, WAIT_MS * 3);
+
   // Pi's continueRecent() only takes a file whose header names the current cwd from a custom
   // session dir, so a chat whose working folder changed restarted as a new, empty session.
   it('resumes its own session after the working folder changed', async () => {

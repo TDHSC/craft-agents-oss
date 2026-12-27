@@ -1678,7 +1678,13 @@ async function handleRewindToTurn(msg: Extract<InboundMessage, { type: 'rewind_t
       throw new Error(`Rewind anchor not found: ${targetId}`);
     }
     if (!targetId) targetId = firstUserEntryId(session.sessionManager.getBranch());
-    if (targetId) await session.navigateTree(targetId, { summarize: false });
+    if (targetId) {
+      await session.navigateTree(targetId, { summarize: false });
+      // The leaf moves in memory only, and the edited message can bring new tools, which rebuilds the
+      // session from its file before the prompt: the discarded turns, last in the file, would be back.
+      // An entry at the new leaf (not part of the model's context) keeps the rewind in the file.
+      session.sessionManager.appendCustomEntry('craft-rewind-point', { anchorId: msg.anchorId });
+    }
 
     // Drop speculative prefetches tied to the discarded turns.
     prefetchCache.clear();
