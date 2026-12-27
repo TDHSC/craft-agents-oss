@@ -7983,6 +7983,9 @@ export class SessionManager implements ISessionManager {
     }
 
     managed.messages = kept
+    // The task context is not in the transcript: when the turn that carried it is discarded, neither
+    // the rewound conversation nor a seed has it. Forget it was sent so the next turn sends it again.
+    managed.taskContextFingerprint = undefined
     if (needsSeed && !unstartedFork && conversational.length > 0) managed.rewindSeedPending = true
     managed.streamingText = ''
     managed.streamingTurnId = undefined

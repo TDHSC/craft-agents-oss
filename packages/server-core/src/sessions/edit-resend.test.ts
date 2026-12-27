@@ -74,6 +74,21 @@ describe('applyReplaceMessage', () => {
     expect(events).toContainEqual({ type: 'messages_truncated', sessionId: 's1', removedMessageIds: ['u2', 'a2', 'u3'] })
   })
 
+  it('sends the task context again after a rewind, but not after a queued message is edited', async () => {
+    const managed = buildSession({ taskSlug: 'ship-it', taskContextFingerprint: 'sent' })
+    managed.agent = fakeAgent() as never
+    ;(sm as any).lookupRewindAnchor = async () => 'anchor-a1'
+    managed.messages.push({ id: 'q1', role: 'user', content: 'q1', timestamp: 9, isQueued: true } as never)
+    managed.messageQueue = [{ message: 'q1', messageId: 'q1' } as never]
+
+    // Queued: it never reached the agent, so what the agent knows is unchanged
+    await (sm as any).applyReplaceMessage(managed, 'q1')
+    expect(managed.taskContextFingerprint).toBe('sent')
+
+    await (sm as any).applyReplaceMessage(managed, 'u2')
+    expect(managed.taskContextFingerprint).toBeUndefined()
+  })
+
   it('rewinds before the first message when the first message is edited', async () => {
     const managed = buildSession()
     const agent = fakeAgent()
